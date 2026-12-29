@@ -15,9 +15,3 @@ def optimal_satisfaction_level(probabilities: Sequence[float]) -> float:
         raise ValueError("S_opt requires at least two arms")
     ordered = np.sort(probabilities)
     return float((ordered[-1] + ordered[-2]) / 2.0)
-
-
-def regret(best_probability: float, chosen_probability: float) -> float:
-    """Return one-step pseudo-regret `E[r_1st] - E[r_chosen]` (paper eq:regret_definition)."""
-
-    return float(best_probability - chosen_probability)

@@ -1,8 +1,5 @@
-"""Reusable plotting helpers."""
+"""Shared figure style and output helper."""
 
-from .exp2 import regret_mean_curve, save_experiment2_figures
+from .style import LINE_ALPHA, METHOD_STYLES, paper_style, save_figure
 
-__all__ = [
-    "regret_mean_curve",
-    "save_experiment2_figures",
-]
+__all__ = ["LINE_ALPHA", "METHOD_STYLES", "paper_style", "save_figure"]

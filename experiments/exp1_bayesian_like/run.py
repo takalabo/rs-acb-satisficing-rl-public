@@ -1,6 +1,6 @@
 """Entry point for Experiment 1 (paper Sec. 5).
 
-Compares the internal dynamics of Standard-Bayes, Forgetful-Bayes, ACB, and
+Fig. 3 (a)-(c): compares the internal dynamics of Standard-Bayes, Forgetful-Bayes, ACB, and
 FQL on a two-armed Bernoulli bandit with reward probabilities `[0.2, 0.8]`.
 Arms are forced to alternate for the first 100 steps; afterwards every method
 acts greedily on its own estimate. Traces are averaged over simulations.
@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Sequence
 import argparse
+import json
 import sys
 
 import numpy as np
@@ -22,6 +23,8 @@ if __package__ is None or __package__ == "":
     sys.path.insert(0, str(repo_root / "src"))
 
 from rs_acb.bandit import BernoulliBandit  # noqa: E402
+from rs_acb.stats import bootstrap_trace_ci  # noqa: E402
+from rs_acb.table_io import select, unique_in_order, write_table  # noqa: E402
 from experiments.exp1_bayesian_like.methods import ACB, FQL, ForgetfulBayes, StandardBayes  # noqa: E402
 
 # Paper defaults (Sec. 5.1 and Fig. 3).
@@ -35,8 +38,7 @@ DEFAULT_BETA0 = 1.6
 DEFAULT_INITIAL_TRIAL_COUNT = 1e-4
 DEFAULT_FQL_LEARNING_RATE = 0.1
 DEFAULT_FQL_FORGETTING_RATE = 0.8
-# Not stated in the paper; value used by the original notebook.
-DEFAULT_DBM_GAMMA = 0.95
+DEFAULT_GAMMA = 0.95
 
 AGENT_LABELS = (
     "Standard-Bayes",
@@ -48,7 +50,11 @@ AGENT_LABELS = (
 
 @dataclass
 class Experiment1Log:
-    """Per-agent traces averaged over simulations; arrays have shape `(T, K)`."""
+    """Per-agent traces averaged over simulations; arrays have shape `(T, K)`.
+
+    `ci_low` and `ci_high` hold the bounds of the 95% bootstrap confidence
+    interval of the mean for every field of `TRACE_FIELDS`.
+    """
 
     probabilities: list[float]
     forced_steps: int
@@ -57,7 +63,8 @@ class Experiment1Log:
     initial_alpha: np.ndarray
     initial_beta: np.ndarray
     initial_mean: np.ndarray
-    selection_rate: np.ndarray
+    ci_low: dict[str, np.ndarray]
+    ci_high: dict[str, np.ndarray]
 
 
 def _make_agents(
@@ -65,16 +72,18 @@ def _make_agents(
     *,
     alpha0: float,
     beta0: float,
-    dbm_gamma: float,
+    gamma: float,
     satisfaction_level: float,
     initial_trial_count: float,
     fql_learning_rate: float,
     fql_forgetting_rate: float,
 ) -> dict[str, object]:
-    # ACB and FQL start every arm at the prior mean S (= mu) (paper Sec. 5.1).
+    # ACB starts every arm at S and FQL at mu (paper Sec. 5.1: both 0.6). FQL
+    # relaxes toward the prior mean of the Bayes models, mu = alpha0 / (alpha0 + beta0).
+    mu = alpha0 / (alpha0 + beta0)
     return {
         "Standard-Bayes": StandardBayes(num_arms, alpha0=alpha0, beta0=beta0),
-        "Forgetful-Bayes": ForgetfulBayes(num_arms, alpha0=alpha0, beta0=beta0, gamma=dbm_gamma),
+        "Forgetful-Bayes": ForgetfulBayes(num_arms, alpha0=alpha0, beta0=beta0, gamma=gamma),
         "Attention-competitive-Bayes": ACB(
             num_arms,
             satisfaction_level=satisfaction_level,
@@ -83,8 +92,8 @@ def _make_agents(
         ),
         "FQL": FQL(
             num_arms,
-            mu=satisfaction_level,
-            initial_action_value=satisfaction_level,
+            mu=mu,
+            initial_action_value=mu,
             initial_trial_count=initial_trial_count,
             learning_rate=fql_learning_rate,
             forgetting_rate=fql_forgetting_rate,
@@ -101,7 +110,7 @@ def run_experiment1(
     forced_steps: int = DEFAULT_FORCED_STEPS,
     alpha0: float = DEFAULT_ALPHA0,
     beta0: float = DEFAULT_BETA0,
-    dbm_gamma: float = DEFAULT_DBM_GAMMA,
+    gamma: float = DEFAULT_GAMMA,
     satisfaction_level: float = DEFAULT_SATISFACTION_LEVEL,
     initial_trial_count: float = DEFAULT_INITIAL_TRIAL_COUNT,
     fql_learning_rate: float = DEFAULT_FQL_LEARNING_RATE,
@@ -117,8 +126,10 @@ def run_experiment1(
     num_arms = len(probabilities)
     forced_actions = np.arange(forced_steps) % num_arms
 
-    keys = ("estimates", "internal_counts", "initial_alpha", "initial_beta", "selection_rate")
-    sums = {label: {key: np.zeros((horizon, num_arms)) for key in keys} for label in AGENT_LABELS}
+    keys = ("estimates", "internal_counts", "initial_alpha", "initial_beta")
+    traces = {
+        label: {key: np.empty((num_runs, horizon, num_arms)) for key in keys} for label in AGENT_LABELS
+    }
 
     for run_index in range(num_runs):
         env_seed = seed + run_index
@@ -126,7 +137,7 @@ def run_experiment1(
             num_arms,
             alpha0=alpha0,
             beta0=beta0,
-            dbm_gamma=dbm_gamma,
+            gamma=gamma,
             satisfaction_level=satisfaction_level,
             initial_trial_count=initial_trial_count,
             fql_learning_rate=fql_learning_rate,
@@ -134,53 +145,104 @@ def run_experiment1(
         )
         for label, agent in agents.items():
             env = BernoulliBandit(probabilities=np.asarray(probabilities), seed=env_seed)
-            acc = sums[label]
+            trace = traces[label]
             for t in range(horizon):
+                # Record the state at the start of step t, before its update
+                # (step 1 shows the initial prior).
+                initial_alpha, initial_beta = agent.initial_prior()
+                trace["estimates"][run_index, t] = agent.estimates()
+                trace["internal_counts"][run_index, t] = agent.internal_counts()
+                trace["initial_alpha"][run_index, t] = initial_alpha
+                trace["initial_beta"][run_index, t] = initial_beta
+
                 forced = int(forced_actions[t]) if t < forced_steps else None
                 action = agent.select(forced)
                 agent.update(action, env.pull(action))
 
-                initial_alpha, initial_beta = agent.initial_prior()
-                acc["estimates"][t] += agent.estimates()
-                acc["internal_counts"][t] += agent.internal_counts()
-                acc["initial_alpha"][t] += initial_alpha
-                acc["initial_beta"][t] += initial_beta
-                acc["selection_rate"][t, action] += 1.0
-
     logs: dict[str, Experiment1Log] = {}
     for label in AGENT_LABELS:
-        mean = {key: value / num_runs for key, value in sums[label].items()}
+        runs = traces[label]
+        mean = {key: value.mean(axis=0) for key, value in runs.items()}
+        runs["initial_mean"] = runs["initial_alpha"] / (runs["initial_alpha"] + runs["initial_beta"])
+        intervals = {field: bootstrap_trace_ci(runs[field]) for field in TRACE_FIELDS}
         logs[label] = Experiment1Log(
             probabilities=probabilities,
             forced_steps=forced_steps,
             initial_mean=mean["initial_alpha"] / (mean["initial_alpha"] + mean["initial_beta"]),
+            ci_low={field: low for field, (low, _) in intervals.items()},
+            ci_high={field: high for field, (_, high) in intervals.items()},
             **mean,
         )
     return logs
 
 
-def _build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="Run Experiment 1 (paper Sec. 5).")
-    parser.add_argument("--num-runs", type=int, default=DEFAULT_NUM_RUNS)
-    parser.add_argument("--horizon", type=int, default=DEFAULT_HORIZON)
-    parser.add_argument("--seed", type=int, default=0)
-    parser.add_argument("--output-dir", type=Path, default=None)
-    return parser
+TRACE_FIELDS = ("estimates", "internal_counts", "initial_alpha", "initial_beta", "initial_mean")
+
+
+def build_trace_table(logs: dict[str, Experiment1Log]) -> dict[str, list]:
+    """Per-step traces of every agent and arm (one row per agent, step, and arm)."""
+
+    columns = [name for field in TRACE_FIELDS for name in (field, f"{field}_ci_low", f"{field}_ci_high")]
+    table: dict[str, list] = {name: [] for name in ["agent", "step", "arm"] + columns}
+    for label, log in logs.items():
+        horizon, num_arms = log.estimates.shape
+        for arm in range(num_arms):
+            table["agent"].extend([label] * horizon)
+            table["step"].extend(list(range(1, horizon + 1)))
+            table["arm"].extend([arm + 1] * horizon)
+            for field in TRACE_FIELDS:
+                table[field].extend(list(getattr(log, field)[:, arm]))
+                table[f"{field}_ci_low"].extend(list(log.ci_low[field][:, arm]))
+                table[f"{field}_ci_high"].extend(list(log.ci_high[field][:, arm]))
+    return table
+
+
+def logs_from_table(table, *, probabilities: Sequence[float], forced_steps: int) -> dict[str, Experiment1Log]:
+    """Rebuild `Experiment1Log`s from a table written by `build_trace_table`."""
+
+    logs: dict[str, Experiment1Log] = {}
+    for label in unique_in_order(table["agent"]):
+        rows = select(table, agent=label)
+        arms = sorted(set(rows["arm"].astype(int)))
+        by_arm = [select(rows, arm=float(a)) for a in arms]
+        arrays, low, high = (
+            {field: np.column_stack([arm_rows[field + suffix] for arm_rows in by_arm]) for field in TRACE_FIELDS}
+            for suffix in ("", "_ci_low", "_ci_high")
+        )
+        logs[label] = Experiment1Log(
+            probabilities=[float(p) for p in probabilities], forced_steps=int(forced_steps),
+            ci_low=low, ci_high=high, **arrays
+        )
+    return logs
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    args = _build_parser().parse_args(argv)
+    parser = argparse.ArgumentParser(description="Run Experiment 1, Fig. 3 (a)-(c) (paper Sec. 5).")
+    parser.add_argument("--num-runs", type=int, default=DEFAULT_NUM_RUNS)
+    parser.add_argument("--horizon", type=int, default=DEFAULT_HORIZON)
+    parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--output-dir", type=Path, required=True)
+    parser.add_argument("--no-plot", action="store_true", help="write the data only; draw the figure later with plot.py")
+    args = parser.parse_args(argv)
+
     logs = run_experiment1(num_runs=args.num_runs, horizon=args.horizon, seed=args.seed)
     for label, log in logs.items():
         print(
             f"{label}: final estimates = {np.round(log.estimates[-1], 4).tolist()}, "
             f"final internal counts = {np.round(log.internal_counts[-1], 2).tolist()}"
         )
-    if args.output_dir is not None:
-        from experiments.exp1_bayesian_like.plotting import save_experiment1_figure
 
-        path = save_experiment1_figure(logs, args.output_dir)
-        print(f"saved {path}")
+    write_table(args.output_dir / "exp1_traces.csv", build_trace_table(logs))
+    meta = {
+        "probabilities": list(DEFAULT_PROBABILITIES), "forced_steps": DEFAULT_FORCED_STEPS,
+        "num_runs": args.num_runs, "horizon": args.horizon, "seed": args.seed,
+    }
+    (args.output_dir / "exp1_meta.json").write_text(json.dumps(meta, indent=2))
+    if not args.no_plot:
+        from experiments.exp1_bayesian_like.plot import plot_from_directory
+
+        for path in plot_from_directory(args.output_dir, args.output_dir):
+            print(f"saved {path}")
     return 0
 
 

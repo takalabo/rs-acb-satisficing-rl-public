@@ -17,6 +17,11 @@ plot = [
   "matplotlib>=3.7",
   "SciencePlots>=2.1",
 ]
+# Tick labels of Fig. 3 (a)-(c) as in the paper (also needs a LaTeX installation).
+paper = [
+  "matplotlib==3.10.0",
+  "SciencePlots>=2.1",
+]
 
 [tool.setuptools]
 package-dir = {"" = "src"}

@@ -2,20 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-
 import numpy as np
-
-
-@dataclass(frozen=True)
-class BernoulliBanditConfig:
-    """Configuration for a Bernoulli bandit instance."""
-
-    probabilities: np.ndarray
-
-    @property
-    def num_arms(self) -> int:
-        return int(self.probabilities.shape[0])
 
 
 class BernoulliBandit:
@@ -27,16 +14,12 @@ class BernoulliBandit:
             raise ValueError("probabilities must be a 1D array")
         if np.any(probabilities < 0.0) or np.any(probabilities > 1.0):
             raise ValueError("probabilities must be within [0, 1]")
-        self._config = BernoulliBanditConfig(probabilities=probabilities)
+        self.probabilities = probabilities
         self._rng = np.random.default_rng(seed)
 
     @property
-    def probabilities(self) -> np.ndarray:
-        return self._config.probabilities
-
-    @property
     def num_arms(self) -> int:
-        return self._config.num_arms
+        return int(self.probabilities.size)
 
     @property
     def best_probability(self) -> float:
@@ -48,11 +31,13 @@ class BernoulliBandit:
         return int(self._rng.random() < self.probabilities[arm])
 
 
-def sample_bandit_probabilities(
-    num_arms: int,
-    seed: int | None = None,
-) -> np.ndarray:
-    """Sample true reward probabilities from Uniform(0, 1)."""
+def uniform_probabilities(num_arms: int, seed: int | None = None) -> np.ndarray:
+    """Reward probabilities drawn from Uniform(0, 1)."""
 
-    rng = np.random.default_rng(seed)
-    return rng.random(num_arms)
+    return np.random.default_rng(seed).random(num_arms)
+
+
+def evenly_spaced_probabilities(num_arms: int) -> np.ndarray:
+    """Reward probabilities `i / (K + 1)`, `i = 1, ..., K`."""
+
+    return np.arange(1, num_arms + 1) / (num_arms + 1)
